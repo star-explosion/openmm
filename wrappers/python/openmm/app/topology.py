@@ -450,15 +450,15 @@ class Residue(object):
 
     def bonds(self):
         """Iterate over all Bonds involving any atom in this residue."""
-        return ( bond for bond in self.chain.topology.bonds() if ((bond[0] in self._atoms) or (bond[1] in self._atoms)) )
+        return ( bond for bond in self.chain.topology.bonds() if ((bond[0].residue is self) or (bond[1].residue is self)) )
 
     def internal_bonds(self):
         """Iterate over all internal Bonds."""
-        return ( bond for bond in self.chain.topology.bonds() if ((bond[0] in self._atoms) and (bond[1] in self._atoms)) )
+        return ( bond for bond in self.chain.topology.bonds() if ((bond[0].residue is self) and (bond[1].residue is self)) )
 
     def external_bonds(self):
         """Iterate over all Bonds to external atoms."""
-        return ( bond for bond in self.chain.topology.bonds() if ((bond[0] in self._atoms) != (bond[1] in self._atoms)) )
+        return ( bond for bond in self.chain.topology.bonds() if ((bond[0].residue is self) != (bond[1].residue is self)) )
 
     def __len__(self):
         return len(self._atoms)
