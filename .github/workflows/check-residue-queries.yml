@@ -1,0 +1,147 @@
+name: Check residue bond iterators against the parent revision
+on:
+  push:
+    branches: ['verify/residue-index-9fd2b61']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.14']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OPENMM_CPU_THREADS: 2
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9fd2b6178e15cd31b57edc3000b17756e483bab3
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check both revisions and use the same OpenMM wheel for native components
+        run: |
+          set -eu
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 9fd2b6178e15cd31b57edc3000b17756e483bab3
+          test "$(git rev-parse HEAD^)" = 4cdcf2b8ed3ca9471a14c1c8c1d08359dc091bab
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = wrappers/python/openmm/app/topology.py
+          python -m pip install --only-binary=:all: openmm numpy
+          python - <<'PY'
+          from pathlib import Path
+          from importlib.util import find_spec
+          import shutil
+          src=Path('wrappers/python/openmm/app')
+          dst=Path(find_spec('openmm').origin).parent/'app'
+          for file in ['topology.py','pdbfile.py','pdbxfile.py','internal/pdbstructure.py','pdbreporter.py','pdbxreporter.py']:
+              if (src/file).exists():
+                  shutil.copyfile(src/file,dst/file)
+          PY
+      - name: Compare ordered bond identities on bundled systems and generated graphs
+        working-directory: wrappers/python/tests
+        run: |
+          python -u - <<'PY'
+          import ast, copy, gc, os, pickle, random, statistics, subprocess, sys, timeit
+          from pathlib import Path
+          import openmm, numpy
+          from openmm.app import Topology, PDBFile, PDBxFile, element
+          import openmm.app.topology as mod
+          print('ENV',sys.version,openmm.__version__,numpy.__version__,mod.__file__)
+          print('CPU',next(x.strip() for x in open('/proc/cpuinfo') if 'model name' in x))
+          path='wrappers/python/openmm/app/topology.py'
+          assert Path(mod.__file__).read_bytes()==subprocess.check_output(['git','show','HEAD:'+path])
+          source=subprocess.check_output(['git','show','HEAD^:'+path],text=True)
+          tree=next(x for x in ast.parse(source).body if isinstance(x,ast.ClassDef) and x.name=='Residue')
+          names=['bonds','internal_bonds','external_bonds']
+          methods=[x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name in names]
+          assert len(methods)==3
+          ns=dict(vars(mod))
+          exec(compile(ast.Module(body=methods,type_ignores=[]),'original','exec'),ns)
+          pairs=[(ns[n],getattr(mod.Residue,n)) for n in names]
+          def verify(residues):
+              for r in residues:
+                  assert all(a.residue is r for a in r.atoms())
+                  assert len({res.index for res in r.chain.topology.residues()})==r.chain.topology.getNumResidues()
+                  for before,after in pairs:
+                      a,b=list(before(r)),list(after(r))
+                      assert len(a)==len(b) and all(x is y for x,y in zip(a,b))
+          rng=random.Random(389)
+          for j in range(200):
+              t=Topology()
+              atoms=[]
+              for c in range(rng.randint(1,3)):
+                  chain=t.addChain('A')
+                  for i in range(rng.randint(1,6)):
+                      r=t.addResidue('LIG',chain,'1')
+                      for k in range(rng.randrange(9)):
+                          atoms.append(t.addAtom('C',element.carbon,r))
+              if atoms:
+                  for k in range(rng.randint(0,45)):
+                      t.addBond(rng.choice(atoms),rng.choice(atoms))
+              verify(t.residues())
+              if j<12:
+                  verify(copy.deepcopy(t).residues())
+                  verify(pickle.loads(pickle.dumps(t)).residues())
+          print('CONTROL 200 generated topologies plus 12 deep copies and 12 pickle round trips matched')
+          t=Topology()
+          ch=t.addChain()
+          a=t.addResidue('A',ch)
+          b=t.addResidue('B',ch)
+          x,y=t.addAtom('C',element.carbon,a),t.addAtom('N',element.nitrogen,b)
+          lazy=[(before(a),after(a)) for before,after in pairs]
+          t.addBond(y,x)
+          t.addBond(x,x)
+          for left,right in lazy:assert list(left)==list(right)
+          print('CONTROL iterators created before adding bonds agreed')
+          detached=copy.copy(a)
+          for (f,g),count in zip(pairs,[2,1,1]):
+              assert len(list(f(detached)))==len(list(g(detached)))==count
+              assert all(x is y for x,y in zip(f(detached),g(detached)))
+          print('CONTROL shallow copy matched all 3 methods')
+          changing=Topology()
+          chain=changing.addChain()
+          oldr=changing.addResidue('UNK',chain,'7')
+          first=changing.addAtom('C',element.carbon,oldr)
+          newr=changing.addResidue('UNK',chain,'7')
+          left=[(f(newr),g(newr)) for f,g in pairs]
+          p=changing.addAtom('C',element.carbon,newr)
+          q=changing.addAtom('C',element.carbon,newr)
+          changing.addBond(first,p)
+          changing.addBond(q,p)
+          for (i,j),n in zip(left,[2,1,1]):
+              a,b=list(i),list(j)
+              assert a==b and len(b)==n
+          print('CONTROL late atom and bond additions with duplicate IDs agreed')
+          systems=['1T2Y.pdb','nucleic.pdb','bpti.pdb','lysozyme-implicit.pdb','6mvz.cif','gpcr.cif','alanine-dipeptide-explicit.pdb','5dhfr_cube.pdb']
+          for file in systems:
+              cls=PDBxFile if file.endswith('.cif') else PDBFile
+              top=cls('systems/'+file).topology
+              rs=list(top.residues())
+              if len(rs)*top.getNumBonds()>2000000:
+                  rs=[rs[int(i)] for i in numpy.linspace(0,len(rs)-1,48)]
+              verify(rs)
+              print('MATCH',file,top.getNumAtoms(),top.getNumBonds(),len(rs),top.getNumResidues())
+              if file not in ('1T2Y.pdb','nucleic.pdb','lysozyme-implicit.pdb','alanine-dipeptide-explicit.pdb'): continue
+              for name,(f,g) in zip(names,pairs):
+                  def collect(fn):
+                      return [list(fn(r)) for r in rs]
+                  assert collect(f)==collect(g)
+                  timings=[[],[]]
+                  repeat=max(1,100000//max(1,len(rs)*top.getNumBonds()))
+                  for step in range(8):
+                      for i in ([0,1] if step%2 else [1,0]):
+                          elapsed=timeit.timeit(lambda fn=(f,g)[i]:collect(fn),number=repeat)
+                          timings[i].append(elapsed*1000/repeat)
+                  u,v=map(statistics.median,timings)
+                  print('RESULT',file,name,repeat,round(u,4),round(v,4),'ratio',round(u/v,3),'wins',sum(x>y for x,y in zip(*timings)))
+          PY
+      - name: Run the upstream Python topology and structure reader tests
+        if: always()
+        working-directory: wrappers/python/tests
+        run: python -m unittest -v TestTopology TestPdbFile TestPdbxFile TestElement
