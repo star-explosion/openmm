@@ -59,5 +59,16 @@ class TestTopology(unittest.TestCase):
         self.assertEqual(internal_bonds, [ (atom_B1, atom_B2) ])
         self.assertEqual(external_bonds, [ (atom_A1, atom_B1), (atom_B2, atom_C1) ])
 
+        # Continue building the last residue while iterating over its bonds.
+        bonds = residue3.bonds()
+        external = residue3.external_bonds()
+        self.assertEqual(next(bonds), (atom_B2, atom_C1))
+        self.assertEqual(next(external), (atom_B2, atom_C1))
+        atom_C2 = topology.addAtom('C2', element.carbon, residue3)
+        topology.addBond(atom_C1, atom_C2)
+        topology.addBond(atom_C2, atom_A1)
+        self.assertEqual(list(bonds), [(atom_C1, atom_C2), (atom_C2, atom_A1)])
+        self.assertEqual(list(external), [(atom_C2, atom_A1)])
+
 if __name__ == '__main__':
     unittest.main()
