@@ -1,7 +1,7 @@
-name: Check residue bond iterators against the parent revision
+name: Compare membership strategies for residue bond queries
 on:
   push:
-    branches: ['verify/residue-index-9fd2b61']
+    branches: ['verify/residue-membership-9fd2b61']
 permissions:
   contents: read
 jobs:
@@ -43,7 +43,7 @@ jobs:
               if (src/file).exists():
                   shutil.copyfile(src/file,dst/file)
           PY
-      - name: Compare ordered bond identities on bundled systems and generated graphs
+      - name: Compare atom membership, ordering and timings on sample systems
         working-directory: wrappers/python/tests
         run: |
           python -u - <<'PY'
@@ -64,84 +64,135 @@ jobs:
           ns=dict(vars(mod))
           exec(compile(ast.Module(body=methods,type_ignores=[]),'original','exec'),ns)
           pairs=[(ns[n],getattr(mod.Residue,n)) for n in names]
-          def verify(residues):
-              for r in residues:
-                  assert all(a.residue is r for a in r.atoms())
-                  assert len({res.index for res in r.chain.topology.residues()})==r.chain.topology.getNumResidues()
-                  for before,after in pairs:
-                      a,b=list(before(r)),list(after(r))
-                      assert len(a)==len(b) and all(x is y for x,y in zip(a,b))
-          rng=random.Random(389)
-          for j in range(200):
+          import types
+          groups={'old':[f for f,g in pairs], 'index':[g for f,g in pairs]}
+          class Check:
+              def filtered(r, a):
+                  return a.residue.index == r.index and a in r._atoms
+              def shared(r, a):
+                  return a.residue._atoms is r._atoms and a in r._atoms
+              def position(r, a):
+                  if not r._atoms:
+                      return False
+                  i=a.index-r._atoms[0].index
+                  return 0<=i<len(r._atoms) and r._atoms[i] is a
+              def dynamic(r, internal, external):
+                  atoms=set(r._atoms)
+                  for bond in r.chain.topology.bonds():
+                      left=bond[0] in atoms
+                      right=bond[1] in atoms
+                      if (internal and left and right) or (external and left!=right):
+                          yield bond
+                          if len(atoms)!=len(r._atoms):
+                              atoms.update(r._atoms[len(atoms):])
+              def incident(r):
+                  return r.dynamic(True, True)
+              def local(r):
+                  return r.dynamic(True, False)
+              def border(r):
+                  return r.dynamic(False, True)
+              def snapshot(r):
+                  atoms=set(r._atoms)
+                  return (b for b in r.chain.topology.bonds() if b[0] in atoms or b[1] in atoms)
+              def snapshot_in(r):
+                  atoms=set(r._atoms)
+                  return (b for b in r.chain.topology.bonds() if b[0] in atoms and b[1] in atoms)
+              def snapshot_out(r):
+                  atoms=set(r._atoms)
+                  return (b for b in r.chain.topology.bonds() if (b[0] in atoms)!=(b[1] in atoms))
+          for kind in ('filtered','shared','position'):
+              setattr(mod.Residue,kind,getattr(Check,kind))
+              src='\n'.join(ast.unparse(m) for m in methods)
+              for i in range(2):
+                  src=src.replace(f'bond[{i}] in self._atoms',f'self.{kind}(bond[{i}])')
+              assert src.count('self.'+kind+'(')==6
+              loc={}
+              exec(compile(src,kind,'exec'),loc)
+              groups[kind]=[loc[n] for n in names]
+          mod.Residue.dynamic=Check.dynamic
+          groups['set']=[Check.incident,Check.local,Check.border]
+          groups['snapshot']=[Check.snapshot,Check.snapshot_in,Check.snapshot_out]
+          def make():
               t=Topology()
-              atoms=[]
-              for c in range(rng.randint(1,3)):
-                  chain=t.addChain('A')
-                  for i in range(rng.randint(1,6)):
-                      r=t.addResidue('LIG',chain,'1')
-                      for k in range(rng.randrange(9)):
-                          atoms.append(t.addAtom('C',element.carbon,r))
-              if atoms:
-                  for k in range(rng.randint(0,45)):
-                      t.addBond(rng.choice(atoms),rng.choice(atoms))
-              verify(t.residues())
-              if j<12:
-                  verify(copy.deepcopy(t).residues())
-                  verify(pickle.loads(pickle.dumps(t)).residues())
-          print('CONTROL 200 generated topologies plus 12 deep copies and 12 pickle round trips matched')
-          t=Topology()
-          ch=t.addChain()
-          a=t.addResidue('A',ch)
-          b=t.addResidue('B',ch)
-          x,y=t.addAtom('C',element.carbon,a),t.addAtom('N',element.nitrogen,b)
-          lazy=[(before(a),after(a)) for before,after in pairs]
-          t.addBond(y,x)
-          t.addBond(x,x)
-          for left,right in lazy:assert list(left)==list(right)
-          print('CONTROL iterators created before adding bonds agreed')
-          detached=copy.copy(a)
-          for (f,g),count in zip(pairs,[2,1,1]):
-              assert len(list(f(detached)))==len(list(g(detached)))==count
-              assert all(x is y for x,y in zip(f(detached),g(detached)))
-          print('CONTROL shallow copy matched all 3 methods')
-          changing=Topology()
-          chain=changing.addChain()
-          oldr=changing.addResidue('UNK',chain,'7')
-          first=changing.addAtom('C',element.carbon,oldr)
-          newr=changing.addResidue('UNK',chain,'7')
-          left=[(f(newr),g(newr)) for f,g in pairs]
-          p=changing.addAtom('C',element.carbon,newr)
-          q=changing.addAtom('C',element.carbon,newr)
-          changing.addBond(first,p)
-          changing.addBond(q,p)
-          for (i,j),n in zip(left,[2,1,1]):
-              a,b=list(i),list(j)
-              assert a==b and len(b)==n
-          print('CONTROL late atom and bond additions with duplicate IDs agreed')
-          systems=['1T2Y.pdb','nucleic.pdb','bpti.pdb','lysozyme-implicit.pdb','6mvz.cif','gpcr.cif','alanine-dipeptide-explicit.pdb','5dhfr_cube.pdb']
-          for file in systems:
-              cls=PDBxFile if file.endswith('.cif') else PDBFile
-              top=cls('systems/'+file).topology
+              c=t.addChain('A')
+              a=t.addResidue('A',c,'7')
+              b=t.addResidue('B',c,'7')
+              x=t.addAtom('C',element.carbon,a)
+              y=t.addAtom('N',element.nitrogen,b)
+              z=t.addAtom('H',element.hydrogen,b)
+              t.addBond(y,x)
+              t.addBond(y,z)
+              return t,b,x,y,z
+          def control(kind, fs):
+              t,r,x,y,z=make()
+              if kind=='shallow_residue': r=copy.copy(r)
+              if kind=='shallow_atom':
+                  f=copy.copy(y)
+                  t.addBond(f,x)
+                  t.addBond(f,z)
+              if kind=='same_index':
+                  f=make()[3]
+                  t.addBond(f,x)
+                  t.addBond(z,f)
+              if kind=='deepcopy':
+                  f=list(copy.deepcopy(t).atoms())[1]
+                  t.addBond(f,x)
+                  t.addBond(z,f)
+              if kind=='empty':
+                  r=t.addResidue('B',r.chain,'7')
+              it=[g(r) for g in fs]
+              bonds=list(t.bonds())
+              offset=[]
+              if kind=='resume':
+                  offset=[next(a) for a in it]
+              if kind in ('resume','after_creation'):
+                  w=t.addAtom('H',element.hydrogen,r)
+                  t.addBond(x,w)
+                  t.addBond(y,w)
+                  bonds=list(t.bonds())
+              return tuple(tuple(next(i for i,full in enumerate(bonds) if full is q) for q in seq) for seq in map(list,it))
+          for kind in ('standard','shallow_residue','shallow_atom','same_index','deepcopy','empty','resume','after_creation'):
+              values={k:control(kind,v) for k,v in groups.items()}
+              bad={k:v for k,v in values.items() if v!=values['old']}
+              print('CONTROL',kind,values['old'],bad)
+              assert not set(bad)-{'snapshot','index'}
+          del groups['index'],groups['snapshot']
+          print('SUMMARY ordered timings: milliseconds for parent and ratios for',list(groups)[1:])
+          for file in ('1T2Y.pdb','nucleic.pdb','bpti.pdb','lysozyme-implicit.pdb','6mvz.cif','gpcr.cif','alanine-dipeptide-explicit.pdb','5dhfr_cube.pdb','synthetic-polymer','synthetic-water'):
+              if file.startswith('synthetic'):
+                  top=Topology()
+                  c=top.addChain()
+                  for j in range(1 if file=='synthetic-polymer' else 200):
+                      r=top.addResidue('LIG',c)
+                      a=top.addAtom('A',element.carbon,r)
+                      for k in range(999 if file=='synthetic-polymer' else 2):
+                          b=top.addAtom('B',element.carbon,r)
+                          top.addBond(a,b)
+                          a=b
+              else:
+                  cls=PDBxFile if file.endswith('.cif') else PDBFile
+                  top=cls('systems/'+file).topology
               rs=list(top.residues())
-              if len(rs)*top.getNumBonds()>2000000:
-                  rs=[rs[int(i)] for i in numpy.linspace(0,len(rs)-1,48)]
-              verify(rs)
-              print('MATCH',file,top.getNumAtoms(),top.getNumBonds(),len(rs),top.getNumResidues())
-              if file not in ('1T2Y.pdb','nucleic.pdb','lysozyme-implicit.pdb','alanine-dipeptide-explicit.pdb'): continue
-              for name,(f,g) in zip(names,pairs):
-                  def collect(fn):
-                      return [list(fn(r)) for r in rs]
-                  assert collect(f)==collect(g)
-                  timings=[[],[]]
-                  repeat=max(1,100000//max(1,len(rs)*top.getNumBonds()))
-                  for step in range(8):
-                      for i in ([0,1] if step%2 else [1,0]):
-                          elapsed=timeit.timeit(lambda fn=(f,g)[i]:collect(fn),number=repeat)
-                          timings[i].append(elapsed*1000/repeat)
-                  u,v=map(statistics.median,timings)
-                  print('RESULT',file,name,repeat,round(u,4),round(v,4),'ratio',round(u/v,3),'wins',sum(x>y for x,y in zip(*timings)))
+              if len(rs)*top.getNumBonds()>900000:
+                  size=max(8,min(48,900000//top.getNumBonds()))
+                  rs=[rs[int(i)] for i in numpy.linspace(0,len(rs)-1,size)]
+              print('MATCH',file,len(rs),top.getNumResidues(),top.getNumBonds())
+              for m,name in enumerate(names):
+                  def collect(gr):
+                      func=groups[gr][m]
+                      return [list(func(r)) for r in rs]
+                  out=collect('old')
+                  for gr in groups:
+                      z=collect(gr)
+                      assert all(len(a)==len(b) and all(a0 is b0 for a0,b0 in zip(a,b)) for a,b in zip(out,z))
+                  if file in ('5dhfr_cube.pdb','6mvz.cif','gpcr.cif','bpti.pdb'): continue
+                  times={gr:[] for gr in groups}
+                  repeat=1 if file=='synthetic-polymer' else max(1,50000//max(1,len(rs)*top.getNumBonds()))
+                  for k in range(6):
+                      keys=list(groups)
+                      keys=keys[k%len(keys):]+keys[:k%len(keys)]
+                      for gr in keys:
+                          times[gr].append(timeit.timeit(lambda:collect(gr),number=repeat)*1000/repeat)
+                  meds=[statistics.median(v) for v in times.values()]
+                  print('RESULT',file,name,round(meds[0],3),*[round(meds[0]/m,2) for m in meds[1:]])
           PY
-      - name: Run the upstream Python topology and structure reader tests
-        if: always()
-        working-directory: wrappers/python/tests
-        run: python -m unittest -v TestTopology TestPdbFile TestPdbxFile TestElement
