@@ -1,7 +1,7 @@
-name: Check residue bond iterators against the parent revision
+name: Measure ForceField template generation with the two residue iterators
 on:
   push:
-    branches: ['verify/residue-set-1619c5a']
+    branches: ['verify/forcefield-templates-1619c5a']
 permissions:
   contents: read
 jobs:
@@ -39,11 +39,12 @@ jobs:
           import shutil
           src=Path('wrappers/python/openmm/app')
           dst=Path(find_spec('openmm').origin).parent/'app'
-          for file in ['topology.py','pdbfile.py','pdbxfile.py','internal/pdbstructure.py','pdbreporter.py','pdbxreporter.py']:
+          for file in ['topology.py','forcefield.py','pdbfile.py','pdbxfile.py','internal/pdbstructure.py','pdbreporter.py','pdbxreporter.py']:
               if (src/file).exists():
                   shutil.copyfile(src/file,dst/file)
+          shutil.copytree(src/'data',dst/'data',dirs_exist_ok=True)
           PY
-      - name: Compare ordered bond identities on bundled systems and generated graphs
+      - name: Compare complete template generation and PDB reading
         working-directory: wrappers/python/tests
         run: |
           python -u - <<'PY'
@@ -64,173 +65,79 @@ jobs:
           ns=dict(vars(mod))
           exec(compile(ast.Module(body=methods,type_ignores=[]),'original','exec'),ns)
           pairs=[(ns[n],getattr(mod.Residue,n)) for n in names]
-          groups={'old':[f for f,g in pairs],'new':[g for f,g in pairs]}
-          def make():
-              t=Topology()
-              c=t.addChain('A')
-              a=t.addResidue('A',c,'7')
-              b=t.addResidue('B',c,'7')
-              x=t.addAtom('C',element.carbon,a)
-              y=t.addAtom('N',element.nitrogen,b)
-              z=t.addAtom('H',element.hydrogen,b)
-              t.addBond(y,x)
-              t.addBond(y,z)
-              return t,b,x,y,z
-          def control(kind, fs):
-              t,r,x,y,z=make()
-              if kind=='shallow_residue': r=copy.copy(r)
-              if kind=='shallow_atom':
-                  f=copy.copy(y)
-                  t.addBond(f,x)
-                  t.addBond(f,z)
-              if kind=='same_index':
-                  f=make()[3]
-                  t.addBond(f,x)
-                  t.addBond(z,f)
-              if kind=='deepcopy':
-                  f=list(copy.deepcopy(t).atoms())[1]
-                  t.addBond(f,x)
-                  t.addBond(z,f)
-              if kind=='empty':
-                  r=t.addResidue('B',r.chain,'7')
-              it=[g(r) for g in fs]
-              bonds=list(t.bonds())
-          
-              if kind=='resume':
-                  for g,idx in zip(it,(0,1,0)):
-                      assert next(g) is bonds[idx]
-              if kind in ('resume','after_creation'):
-                  w=t.addAtom('H',element.hydrogen,r)
-                  t.addBond(x,w)
-                  t.addBond(y,w)
-                  bonds=list(t.bonds())
-              return tuple(tuple(next(i for i,full in enumerate(bonds) if full is q) for q in seq) for seq in map(list,it))
-          for kind in ('standard','shallow_residue','shallow_atom','same_index','deepcopy','empty','resume','after_creation'):
-              values={k:control(kind,v) for k,v in groups.items()}
-              bad={k:v for k,v in values.items() if v!=values['old']}
-              print('CONTROL',kind,values['old'],bad)
-              assert not bad
-          def verify(residues):
-              for r in residues:
-                  assert all(a.residue is r for a in r.atoms())
-                  assert len({res.index for res in r.chain.topology.residues()})==r.chain.topology.getNumResidues()
-                  for before,after in pairs:
-                      a,b=list(before(r)),list(after(r))
-                      assert len(a)==len(b) and all(x is y for x,y in zip(a,b))
-          rng=random.Random(389)
-          for j in range(200):
-              t=Topology()
-              atoms=[]
-              for c in range(rng.randint(1,3)):
-                  chain=t.addChain('A')
-                  for i in range(rng.randint(1,6)):
-                      r=t.addResidue('LIG',chain,'1')
-                      for k in range(rng.randrange(9)):
-                          atoms.append(t.addAtom('C',element.carbon,r))
-              if atoms:
-                  for k in range(rng.randint(0,45)):
-                      t.addBond(rng.choice(atoms),rng.choice(atoms))
-              verify(t.residues())
-              if j<12:
-                  verify(copy.deepcopy(t).residues())
-                  verify(pickle.loads(pickle.dumps(t)).residues())
-          print('CONTROL 200 generated topologies plus 12 deep copies and 12 pickle round trips matched')
-          t=Topology()
-          ch=t.addChain()
-          a=t.addResidue('A',ch)
-          b=t.addResidue('B',ch)
-          x,y=t.addAtom('C',element.carbon,a),t.addAtom('N',element.nitrogen,b)
-          lazy=[(before(a),after(a)) for before,after in pairs]
-          t.addBond(y,x)
-          t.addBond(x,x)
-          for left,right in lazy:assert list(left)==list(right)
-          print('CONTROL iterators created before adding bonds agreed')
-          detached=copy.copy(a)
-          for (f,g),count in zip(pairs,[2,1,1]):
-              assert len(list(f(detached)))==len(list(g(detached)))==count
-              assert all(x is y for x,y in zip(f(detached),g(detached)))
-          print('CONTROL shallow copy matched all 3 methods')
-          changing=Topology()
-          chain=changing.addChain()
-          oldr=changing.addResidue('UNK',chain,'7')
-          first=changing.addAtom('C',element.carbon,oldr)
-          newr=changing.addResidue('UNK',chain,'7')
-          left=[(f(newr),g(newr)) for f,g in pairs]
-          p=changing.addAtom('C',element.carbon,newr)
-          q=changing.addAtom('C',element.carbon,newr)
-          changing.addBond(first,p)
-          changing.addBond(q,p)
-          for (i,j),n in zip(left,[2,1,1]):
-              a,b=list(i),list(j)
-              assert a==b and len(b)==n
-          print('CONTROL late atom and bond additions with duplicate IDs agreed')
-          systems=['1T2Y.pdb','nucleic.pdb','bpti.pdb','lysozyme-implicit.pdb','6mvz.cif','gpcr.cif','alanine-dipeptide-explicit.pdb','5dhfr_cube.pdb']
-          for file in systems:
-              cls=PDBxFile if file.endswith('.cif') else PDBFile
-              top=cls('systems/'+file).topology
-              rs=list(top.residues())
-              if len(rs)*top.getNumBonds()>2000000:
-                  rs=[rs[int(i)] for i in numpy.linspace(0,len(rs)-1,48)]
-              verify(rs)
-              print('MATCH',file,top.getNumAtoms(),top.getNumBonds(),len(rs),top.getNumResidues())
-              if file not in ('1T2Y.pdb','nucleic.pdb','lysozyme-implicit.pdb','alanine-dipeptide-explicit.pdb'): continue
-              for name,(f,g) in zip(names,pairs):
-                  def collect(fn):
-                      return [list(fn(r)) for r in rs]
-                  assert collect(f)==collect(g)
-                  timings=[[],[]]
-                  repeat=max(1,100000//max(1,len(rs)*top.getNumBonds()))
-                  for step in range(8):
-                      for i in ([0,1] if step%2 else [1,0]):
-                          elapsed=timeit.timeit(lambda fn=(f,g)[i]:collect(fn),number=repeat)
-                          timings[i].append(elapsed*1000/repeat)
-                  u,v=map(statistics.median,timings)
-                  print('RESULT',file,name,repeat,round(u,4),round(v,4),'ratio',round(u/v,3),'wins',sum(x>y for x,y in zip(*timings)))
-          import tracemalloc
-          for file in ('1T2Y.pdb','nucleic.pdb','lysozyme-implicit.pdb','alanine-dipeptide-explicit.pdb','synthetic-single'):
-              if file=='synthetic-single':
-                  top=Topology()
-                  res=top.addResidue('BIG',top.addChain())
-                  one=top.addAtom('A',element.carbon,res)
-                  for i in range(999):
-                      two=top.addAtom('B',element.carbon,res)
-                      top.addBond(one,two)
-                      one=two
-              else:
-                  top=PDBFile('systems/'+file).topology
-              residues=list(top.residues())
-              if len(residues)>200:
-                  residues=[residues[int(i)] for i in numpy.linspace(0,len(residues)-1,100)]
-              f,g=pairs[0]
-              for mode in ('first','full'):
-                  def check(fn):
-                      if mode=='first':
-                          return [next(fn(r),None) for r in residues]
-                      return [list(fn(r)) for r in residues]
-                  assert check(f)==check(g)
-                  n=max(1,40000//(len(residues)*top.getNumBonds())) if file!='synthetic-single' else (800 if mode=='first' else 1)
+          from openmm.app import ForceField
+          import openmm.app.forcefield as ffmod
+          assert Path(ffmod.__file__).read_bytes()==subprocess.check_output(['git','show','HEAD:wrappers/python/openmm/app/forcefield.py'])
+          revs=[[fn[i] for fn in pairs] for i in (0,1)]
+          def switch(i):
+              for attr,f in zip(names,revs[i]):
+                  setattr(mod.Residue,attr,f)
+          def signature(out):
+              templates,residues=out
+              assert len(templates)==len(residues)
+              return [(r.index,r.name,tmp.name,[(a.name,a.type,a.element,a.parameters,a.bondedTo,a.externalBonds)for a in tmp.atoms],tmp.bonds,tmp.externalBonds)for r,tmp in zip(residues,templates)]
+          cases=[
+              ('nacl-water',('tip3p.xml',)),
+              ('T4-lysozyme-L99A-p-xylene-implicit',('amber99sb.xml','tip3p.xml')),
+              ('glycopeptide',('amber99sb.xml','tip3p.xml')),
+              ('alanine-dipeptide-explicit',('tip3p.xml',)),
+              ('methanol-box',('tip3p.xml',)),
+              ('formaldehyde',()),
+              ('1T2Y',()),
+              ('nucleic',()),
+              ('lysozyme-implicit',()),
+          ]
+          for file,xml in cases:
+              path='systems/'+file+'.pdb'
+              top=PDBFile(path).topology
+              ff=ForceField(*xml)
+              count=len(ff.getUnmatchedResidues(top))
+              template_fn=ff.generateTemplatesForUnmatchedResidues
+              switch(0)
+              answer=signature(template_fn(top))
+              switch(1)
+              assert signature(template_fn(top))==answer
+              print('MATCH',file,xml or 'empty',top.getNumResidues(),top.getNumBonds(),'unmatched',count,'templates',len(answer))
+              if file=='nacl-water': assert count==24 and len(answer)==2
+              for mode in ('templates','parse+templates'):
+                  if mode=='parse+templates' and file not in ('nacl-water','T4-lysozyme-L99A-p-xylene-implicit','1T2Y','nucleic','lysozyme-implicit','methanol-box'):continue
+                  if mode=='templates':
+                      def call():return template_fn(top)
+                  else:
+                      def call():return template_fn(PDBFile(path).topology)
+                  for i in (0,1):
+                      switch(i)
+                      assert signature(call())==answer
+                  n=(150 if mode=='templates' else 10) if file=='formaldehyde' else 1
+                  tm=[[],[]]
+                  for step in range(10):
+                      for idx in ((0,1) if step%2==0 else (1,0)):
+                          switch(idx)
+                          gc.collect()
+                          tm[idx].append(timeit.timeit(call,number=n)*1000/n)
+                          assert signature(call())==answer
+                  u,v=map(statistics.median,tm)
+                  print('RESULT',file,mode,n,'median-ms',round(u,5),round(v,5),'ratio',round(u/v,3),'wins',sum(y<x for x,y in zip(*tm)))
+              switch(1)
+              if file in ('formaldehyde','nucleic','1T2Y','lysozyme-implicit','T4-lysozyme-L99A-p-xylene-implicit'):
+                  residue=next(top.residues())
+                  first=[next(m[0](residue),None) for m in revs]
+                  assert first[0] is first[1]
                   tm=[[],[]]
                   for step in range(8):
-                      for j in ((0,1) if step%2==0 else (1,0)):
-                          tm[j].append(timeit.timeit(lambda fn=(f,g)[j]:check(fn),number=n)*1000/n)
+                      for idx in ((0,1) if step%2==0 else (1,0)):
+                          tm[idx].append(timeit.timeit(lambda f=revs[idx][0]:next(f(residue),None),number=2000)*500)
                   u,v=map(statistics.median,tm)
-                  mem=[]
-                  for fn in (f,g):
-                      gc.collect()
-                      tracemalloc.start()
-                      check(fn)
-                      mem.append(tracemalloc.get_traced_memory()[1])
-                      tracemalloc.stop()
-                  print('CASE',file,mode,len(residues),n,'ms',round(u,6),round(v,6),'ratio',round(u/v,3),'peak',mem)
+                  print('CASE',file,'first residue only first bond us',round(u,4),round(v,4),'ratio',round(u/v,3))
           PY
-      - name: Run topology and structure reader tests on candidate and parent
+      - name: Run focused ForceField tests
         if: always()
         working-directory: wrappers/python/tests
         run: |
           set -eu
-          echo 'CHECK candidate with new tests'
-          python -m unittest -v TestTopology TestPdbFile TestPdbxFile TestElement
+          echo 'CHECK candidate with upstream tests'
+          python -m unittest -v TestForceField.TestForceField.test_getUnmatchedResidues TestForceField.TestForceField.test_generateTemplatesForUnmatchedResidues TestForceField.TestForceField.test_getMatchingTemplates TestForceField.TestForceField.test_matchErrorMessages TestForceField.TestForceField.test_residueTemplateGenerator
           dst="$(python -c "import openmm.app.topology as t;print(t.__file__)")"
           git show HEAD^:wrappers/python/openmm/app/topology.py > "$dst"
-          echo 'CHECK parent with new tests'
-          python -m unittest -v TestTopology TestPdbFile TestPdbxFile TestElement
+          echo 'CHECK parent with upstream tests'
+          python -m unittest -v TestForceField.TestForceField.test_getUnmatchedResidues TestForceField.TestForceField.test_generateTemplatesForUnmatchedResidues TestForceField.TestForceField.test_getMatchingTemplates TestForceField.TestForceField.test_matchErrorMessages TestForceField.TestForceField.test_residueTemplateGenerator
