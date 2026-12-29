@@ -1,7 +1,7 @@
 name: Check residue bond iterators against the parent revision
 on:
   push:
-    branches: ['verify/residue-index-9fd2b61']
+    branches: ['verify/residue-set-1619c5a']
 permissions:
   contents: read
 jobs:
@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9fd2b6178e15cd31b57edc3000b17756e483bab3
+          ref: 1619c5a4486ef3a9f1310bbfab08b5a6176a9d7d
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@v6
@@ -28,11 +28,11 @@ jobs:
         run: |
           set -eu
           git log -2 --format=%H
-          test "$(git rev-parse HEAD)" = 9fd2b6178e15cd31b57edc3000b17756e483bab3
+          test "$(git rev-parse HEAD)" = 1619c5a4486ef3a9f1310bbfab08b5a6176a9d7d
           test "$(git rev-parse HEAD^)" = 4cdcf2b8ed3ca9471a14c1c8c1d08359dc091bab
           git diff --check HEAD^ HEAD
-          test "$(git diff --name-only HEAD^ HEAD)" = wrappers/python/openmm/app/topology.py
-          python -m pip install --only-binary=:all: openmm numpy
+          git diff --name-only HEAD^ HEAD | diff - <(printf "%s\n" wrappers/python/openmm/app/topology.py wrappers/python/tests/TestTopology.py)
+          python -m pip install --only-binary=:all: openmm==8.6.1 numpy
           python - <<'PY'
           from pathlib import Path
           from importlib.util import find_spec
@@ -64,6 +64,52 @@ jobs:
           ns=dict(vars(mod))
           exec(compile(ast.Module(body=methods,type_ignores=[]),'original','exec'),ns)
           pairs=[(ns[n],getattr(mod.Residue,n)) for n in names]
+          groups={'old':[f for f,g in pairs],'new':[g for f,g in pairs]}
+          def make():
+              t=Topology()
+              c=t.addChain('A')
+              a=t.addResidue('A',c,'7')
+              b=t.addResidue('B',c,'7')
+              x=t.addAtom('C',element.carbon,a)
+              y=t.addAtom('N',element.nitrogen,b)
+              z=t.addAtom('H',element.hydrogen,b)
+              t.addBond(y,x)
+              t.addBond(y,z)
+              return t,b,x,y,z
+          def control(kind, fs):
+              t,r,x,y,z=make()
+              if kind=='shallow_residue': r=copy.copy(r)
+              if kind=='shallow_atom':
+                  f=copy.copy(y)
+                  t.addBond(f,x)
+                  t.addBond(f,z)
+              if kind=='same_index':
+                  f=make()[3]
+                  t.addBond(f,x)
+                  t.addBond(z,f)
+              if kind=='deepcopy':
+                  f=list(copy.deepcopy(t).atoms())[1]
+                  t.addBond(f,x)
+                  t.addBond(z,f)
+              if kind=='empty':
+                  r=t.addResidue('B',r.chain,'7')
+              it=[g(r) for g in fs]
+              bonds=list(t.bonds())
+          
+              if kind=='resume':
+                  for g,idx in zip(it,(0,1,0)):
+                      assert next(g) is bonds[idx]
+              if kind in ('resume','after_creation'):
+                  w=t.addAtom('H',element.hydrogen,r)
+                  t.addBond(x,w)
+                  t.addBond(y,w)
+                  bonds=list(t.bonds())
+              return tuple(tuple(next(i for i,full in enumerate(bonds) if full is q) for q in seq) for seq in map(list,it))
+          for kind in ('standard','shallow_residue','shallow_atom','same_index','deepcopy','empty','resume','after_creation'):
+              values={k:control(kind,v) for k,v in groups.items()}
+              bad={k:v for k,v in values.items() if v!=values['old']}
+              print('CONTROL',kind,values['old'],bad)
+              assert not bad
           def verify(residues):
               for r in residues:
                   assert all(a.residue is r for a in r.atoms())
@@ -140,8 +186,51 @@ jobs:
                           timings[i].append(elapsed*1000/repeat)
                   u,v=map(statistics.median,timings)
                   print('RESULT',file,name,repeat,round(u,4),round(v,4),'ratio',round(u/v,3),'wins',sum(x>y for x,y in zip(*timings)))
+          import tracemalloc
+          for file in ('1T2Y.pdb','nucleic.pdb','lysozyme-implicit.pdb','alanine-dipeptide-explicit.pdb','synthetic-single'):
+              if file=='synthetic-single':
+                  top=Topology()
+                  res=top.addResidue('BIG',top.addChain())
+                  one=top.addAtom('A',element.carbon,res)
+                  for i in range(999):
+                      two=top.addAtom('B',element.carbon,res)
+                      top.addBond(one,two)
+                      one=two
+              else:
+                  top=PDBFile('systems/'+file).topology
+              residues=list(top.residues())
+              if len(residues)>200:
+                  residues=[residues[int(i)] for i in numpy.linspace(0,len(residues)-1,100)]
+              f,g=pairs[0]
+              for mode in ('first','full'):
+                  def check(fn):
+                      if mode=='first':
+                          return [next(fn(r),None) for r in residues]
+                      return [list(fn(r)) for r in residues]
+                  assert check(f)==check(g)
+                  n=max(1,40000//(len(residues)*top.getNumBonds())) if file!='synthetic-single' else (800 if mode=='first' else 1)
+                  tm=[[],[]]
+                  for step in range(8):
+                      for j in ((0,1) if step%2==0 else (1,0)):
+                          tm[j].append(timeit.timeit(lambda fn=(f,g)[j]:check(fn),number=n)*1000/n)
+                  u,v=map(statistics.median,tm)
+                  mem=[]
+                  for fn in (f,g):
+                      gc.collect()
+                      tracemalloc.start()
+                      check(fn)
+                      mem.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                  print('CASE',file,mode,len(residues),n,'ms',round(u,6),round(v,6),'ratio',round(u/v,3),'peak',mem)
           PY
-      - name: Run the upstream Python topology and structure reader tests
+      - name: Run topology and structure reader tests on candidate and parent
         if: always()
         working-directory: wrappers/python/tests
-        run: python -m unittest -v TestTopology TestPdbFile TestPdbxFile TestElement
+        run: |
+          set -eu
+          echo 'CHECK candidate with new tests'
+          python -m unittest -v TestTopology TestPdbFile TestPdbxFile TestElement
+          dst="$(python -c "import openmm.app.topology as t;print(t.__file__)")"
+          git show HEAD^:wrappers/python/openmm/app/topology.py > "$dst"
+          echo 'CHECK parent with new tests'
+          python -m unittest -v TestTopology TestPdbFile TestPdbxFile TestElement
